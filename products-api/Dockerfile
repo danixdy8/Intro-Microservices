@@ -10,6 +10,7 @@ RUN npm install --omit=dev
 COPY src ./src
 
 RUN mkdir -p /data
+ENV DB_BACKEND=sqlite
 ENV DB_PATH=/data/products.db
 ENV PORT=8003
 

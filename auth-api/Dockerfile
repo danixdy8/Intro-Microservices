@@ -11,9 +11,10 @@ FROM eclipse-temurin:21-jre
 
 WORKDIR /app
 RUN mkdir -p /data
+ENV DB_BACKEND=sqlite
 ENV DB_PATH=/data/auth.db
 
-COPY --from=builder /build/target/auth-api-1.0.0.jar app.jar
+COPY --from=builder /build/target/auth-api-2.0.0.jar app.jar
 
 EXPOSE 8001
 

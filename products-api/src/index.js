@@ -1,101 +1,120 @@
 const express = require('express');
-const { db, DB_PATH } = require('./db');
+const {
+  DB_BACKEND,
+  DB_PATH,
+  AWS_REGION,
+  DYNAMODB_TABLE,
+  countProducts,
+  createProduct,
+  listProducts,
+  getProduct,
+  updateProduct,
+  deleteProduct,
+} = require('./db');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 8003;
 
 app.use(express.json());
 
-app.get('/health', (_req, res) => {
-  const { total } = db.prepare('SELECT COUNT(*) AS total FROM products').get();
-  res.json({
-    service: 'products-api',
-    language: 'JavaScript / Express',
-    status: 'UP',
-    database: DB_PATH,
-    records: total,
-  });
+app.get('/health', async (_req, res) => {
+  try {
+    const records = await countProducts();
+    res.json({
+      service: 'products-api',
+      language: 'JavaScript / Express',
+      status: 'UP',
+      backend: DB_BACKEND,
+      database: DB_BACKEND === 'dynamodb' ? DYNAMODB_TABLE : DB_PATH,
+      region: DB_BACKEND === 'dynamodb' ? AWS_REGION : 'local',
+      records,
+    });
+  } catch (err) {
+    res.status(500).json({ status: 'ERROR', error: err.message });
+  }
 });
 
-app.post('/products', (req, res) => {
-  const { name, description = '', price, stock = 0, category = 'General' } = req.body || {};
+app.post('/products', async (req, res) => {
+  try {
+    const { name, description = '', price, stock = 0, category = 'General' } = req.body || {};
 
-  if (!name || typeof price !== 'number' || Number.isNaN(price) || price < 0) {
-    return res.status(400).json({ error: 'Debe proporcionar name y un price numérico válido (>= 0)' });
+    if (!name || typeof price !== 'number' || Number.isNaN(price) || price < 0) {
+      return res.status(400).json({ error: 'Debe proporcionar name y un price numérico válido (>= 0)' });
+    }
+    if (typeof stock !== 'number' || !Number.isInteger(stock) || stock < 0) {
+      return res.status(400).json({ error: 'El stock debe ser un número entero mayor o igual a 0' });
+    }
+
+    const created = await createProduct({
+      name: String(name).trim(),
+      description: String(description).trim(),
+      price,
+      stock,
+      category: String(category).trim(),
+    });
+    return res.status(201).json({ message: 'Producto registrado correctamente', data: created });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
-  if (typeof stock !== 'number' || !Number.isInteger(stock) || stock < 0) {
-    return res.status(400).json({ error: 'El stock debe ser un número entero mayor o igual a 0' });
-  }
-
-  const info = db
-    .prepare('INSERT INTO products (name, description, price, stock, category) VALUES (?, ?, ?, ?, ?)')
-    .run(String(name).trim(), String(description).trim(), price, stock, String(category).trim());
-
-  const created = db.prepare('SELECT * FROM products WHERE id = ?').get(info.lastInsertRowid);
-  return res.status(201).json({ message: 'Producto registrado correctamente', data: created });
 });
 
-app.get('/products', (_req, res) => {
-  const rows = db.prepare('SELECT * FROM products ORDER BY id ASC').all();
-  res.json({ total: rows.length, data: rows });
+app.get('/products', async (_req, res) => {
+  try {
+    const rows = await listProducts();
+    res.json({ total: rows.length, data: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-app.get('/products/:id', (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id)) {
-    return res.status(400).json({ error: 'ID de producto inválido' });
+app.get('/products/:id', async (req, res) => {
+  try {
+    const result = await getProduct(req.params.id);
+    if (result && result.invalidId) {
+      return res.status(400).json({ error: 'ID de producto inválido' });
+    }
+    if (!result) {
+      return res.status(404).json({ error: `Producto con ID ${req.params.id} no encontrado` });
+    }
+    return res.json({ data: result });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
-  const row = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
-  if (!row) {
-    return res.status(404).json({ error: `Producto con ID ${id} no encontrado` });
-  }
-  return res.json({ data: row });
 });
 
-app.put('/products/:id', (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id)) {
-    return res.status(400).json({ error: 'ID de producto inválido' });
+app.put('/products/:id', async (req, res) => {
+  try {
+    const result = await updateProduct(req.params.id, req.body || {});
+    if (result && result.invalidId) {
+      return res.status(400).json({ error: 'ID de producto inválido' });
+    }
+    if (result && result.invalidData) {
+      return res.status(400).json({ error: 'Datos de actualización inválidos' });
+    }
+    if (!result) {
+      return res.status(404).json({ error: `Producto con ID ${req.params.id} no encontrado` });
+    }
+    return res.json({ message: 'Producto actualizado correctamente', data: result });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
-
-  const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
-  if (!existing) {
-    return res.status(404).json({ error: `Producto con ID ${id} no encontrado` });
-  }
-
-  const { name, description, price, stock, category } = req.body || {};
-  const nextName = name !== undefined ? String(name).trim() : existing.name;
-  const nextDesc = description !== undefined ? String(description).trim() : existing.description;
-  const nextPrice = price !== undefined ? Number(price) : existing.price;
-  const nextStock = stock !== undefined ? Number(stock) : existing.stock;
-  const nextCat = category !== undefined ? String(category).trim() : existing.category;
-
-  if (!nextName || Number.isNaN(nextPrice) || nextPrice < 0 || !Number.isInteger(nextStock) || nextStock < 0) {
-    return res.status(400).json({ error: 'Datos de actualización inválidos' });
-  }
-
-  db.prepare(
-    `UPDATE products
-     SET name = ?, description = ?, price = ?, stock = ?, category = ?, updated_at = datetime('now')
-     WHERE id = ?`
-  ).run(nextName, nextDesc, nextPrice, nextStock, nextCat, id);
-
-  const updated = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
-  return res.json({ message: 'Producto actualizado correctamente', data: updated });
 });
 
-app.delete('/products/:id', (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id)) {
-    return res.status(400).json({ error: 'ID de producto inválido' });
+app.delete('/products/:id', async (req, res) => {
+  try {
+    const result = await deleteProduct(req.params.id);
+    if (result.invalidId) {
+      return res.status(400).json({ error: 'ID de producto inválido' });
+    }
+    if (!result.deleted) {
+      return res.status(404).json({ error: `Producto con ID ${req.params.id} no encontrado` });
+    }
+    return res.json({ message: `Producto ${req.params.id} eliminado correctamente`, deleted_id: req.params.id });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
-  const info = db.prepare('DELETE FROM products WHERE id = ?').run(id);
-  if (info.changes === 0) {
-    return res.status(404).json({ error: `Producto con ID ${id} no encontrado` });
-  }
-  return res.json({ message: `Producto ${id} eliminado correctamente`, deleted_id: id });
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Products API (Node/Express) escuchando en :${PORT} con SQLite en ${DB_PATH}`);
+  console.log(`Products API (Node/Express) escuchando en :${PORT} usando backend=${DB_BACKEND}`);
 });

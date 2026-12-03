@@ -1,12 +1,24 @@
 import hashlib
-import sqlite3
 from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 
-from app.database import DB_PATH, get_connection, init_db
+from app.database import (
+    AWS_REGION,
+    DB_BACKEND,
+    DB_PATH,
+    DYNAMODB_TABLE,
+    DuplicateEmailError,
+    count_users,
+    create_user as db_create_user,
+    delete_user as db_delete_user,
+    get_user as db_get_user,
+    init_db,
+    list_users as db_list_users,
+    update_user as db_update_user,
+)
 
 
 @asynccontextmanager
@@ -15,7 +27,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Users API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Users API", version="2.0.0", lifespan=lifespan)
 
 
 class UserCreate(BaseModel):
@@ -36,102 +48,68 @@ def hash_password(raw_password: str) -> str:
     return hashlib.sha256(f"users_api_salt::{raw_password}".encode("utf-8")).hexdigest()
 
 
-def serialize_user(row: sqlite3.Row) -> dict:
-    return {
-        "id": row["id"],
-        "name": row["name"],
-        "email": row["email"],
-        "role": row["role"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
-
-
 @app.get("/health")
 def health():
-    with get_connection() as conn:
-        count = conn.execute("SELECT COUNT(*) AS total FROM users").fetchone()["total"]
+    records = count_users()
     return {
         "service": "users-api",
         "language": "Python / FastAPI",
         "status": "UP",
-        "database": DB_PATH,
-        "records": count,
+        "backend": DB_BACKEND,
+        "database": DYNAMODB_TABLE if DB_BACKEND == "dynamodb" else DB_PATH,
+        "region": AWS_REGION if DB_BACKEND == "dynamodb" else "local",
+        "records": records,
     }
 
 
 @app.post("/users", status_code=status.HTTP_201_CREATED)
 def create_user(payload: UserCreate):
     try:
-        with get_connection() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO users (name, email, password_hash, role)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    payload.name.strip(),
-                    payload.email.strip().lower(),
-                    hash_password(payload.password),
-                    payload.role.strip(),
-                ),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
-            return {"message": "Usuario registrado correctamente", "data": serialize_user(row)}
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=409, detail="Ya existe un usuario con ese correo electrónico")
+        created = db_create_user(
+            name=payload.name.strip(),
+            email=payload.email.strip().lower(),
+            password_hash=hash_password(payload.password),
+            role=payload.role.strip(),
+        )
+        return {"message": "Usuario registrado correctamente", "data": created}
+    except DuplicateEmailError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @app.get("/users")
 def list_users():
-    with get_connection() as conn:
-        rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
-    return {"total": len(rows), "data": [serialize_user(r) for r in rows]}
+    users = db_list_users()
+    return {"total": len(users), "data": users}
 
 
 @app.get("/users/{user_id}")
-def get_user(user_id: int):
-    with get_connection() as conn:
-        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-    if not row:
+def get_user(user_id: str):
+    user = db_get_user(user_id)
+    if not user:
         raise HTTPException(status_code=404, detail=f"Usuario con ID {user_id} no encontrado")
-    return {"data": serialize_user(row)}
+    return {"data": user}
 
 
 @app.put("/users/{user_id}")
-def update_user(user_id: int, payload: UserUpdate):
-    with get_connection() as conn:
-        existing = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        if not existing:
-            raise HTTPException(status_code=404, detail=f"Usuario con ID {user_id} no encontrado")
+def update_user(user_id: str, payload: UserUpdate):
+    try:
+        updated = db_update_user(
+            user_id=user_id,
+            name=payload.name.strip() if payload.name is not None else None,
+            email=payload.email.strip().lower() if payload.email is not None else None,
+            password_hash=hash_password(payload.password) if payload.password is not None else None,
+            role=payload.role.strip() if payload.role is not None else None,
+        )
+    except DuplicateEmailError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
-        new_name = payload.name.strip() if payload.name is not None else existing["name"]
-        new_email = payload.email.strip().lower() if payload.email is not None else existing["email"]
-        new_role = payload.role.strip() if payload.role is not None else existing["role"]
-        new_hash = hash_password(payload.password) if payload.password is not None else existing["password_hash"]
-
-        try:
-            conn.execute(
-                """
-                UPDATE users
-                SET name = ?, email = ?, password_hash = ?, role = ?, updated_at = datetime('now')
-                WHERE id = ?
-                """,
-                (new_name, new_email, new_hash, new_role, user_id),
-            )
-            conn.commit()
-            updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-            return {"message": "Usuario actualizado correctamente", "data": serialize_user(updated)}
-        except sqlite3.IntegrityError:
-            raise HTTPException(status_code=409, detail="El correo electrónico ya pertenece a otro usuario")
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Usuario con ID {user_id} no encontrado")
+    return {"message": "Usuario actualizado correctamente", "data": updated}
 
 
 @app.delete("/users/{user_id}")
-def delete_user(user_id: int):
-    with get_connection() as conn:
-        cursor = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-        conn.commit()
-    if cursor.rowcount == 0:
+def delete_user(user_id: str):
+    if not db_delete_user(user_id):
         raise HTTPException(status_code=404, detail=f"Usuario con ID {user_id} no encontrado")
     return {"message": f"Usuario {user_id} eliminado correctamente", "deleted_id": user_id}

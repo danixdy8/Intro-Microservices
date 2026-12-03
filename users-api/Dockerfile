@@ -8,6 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 
 RUN mkdir -p /data
+ENV DB_BACKEND=sqlite
 ENV DB_PATH=/data/users.db
 
 EXPOSE 8000

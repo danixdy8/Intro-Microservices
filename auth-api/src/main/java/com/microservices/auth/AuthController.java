@@ -1,11 +1,11 @@
 package com.microservices.auth;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 
+import java.sql.SQLException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -13,33 +13,30 @@ import java.util.UUID;
 @RestController
 public class AuthController {
 
-    private final JdbcTemplate jdbcTemplate;
+    private final DatabaseInitializer db;
 
-    @Value("${DB_PATH:/data/auth.db}")
-    private String dbPath;
-
-    public AuthController(JdbcTemplate jdbcTemplate) {
-        this.jdbcTemplate = jdbcTemplate;
+    public AuthController(DatabaseInitializer db) {
+        this.db = db;
     }
 
     public record AuthRequest(String username, String password) {}
 
     @GetMapping({"/auth/status", "/health"})
-    public Map<String, Object> status() {
-        Integer credentialsCount = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM auth_credentials", Integer.class);
-        Integer sessionsCount = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM auth_sessions", Integer.class);
-        return Map.of(
-            "service", "auth-api",
-            "language", "Java / Spring Boot",
-            "status", "UP",
-            "database", dbPath,
-            "credentials_count", credentialsCount != null ? credentialsCount : 0,
-            "sessions_logged", sessionsCount != null ? sessionsCount : 0
-        );
+    public Map<String, Object> status() throws SQLException {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("service", "auth-api");
+        resp.put("language", "Java / Spring Boot");
+        resp.put("status", "UP");
+        resp.put("backend", db.getDbBackend());
+        resp.put("database", db.getTargetDatabaseName());
+        resp.put("region", db.getAwsRegion());
+        resp.put("credentials_count", db.countCredentials());
+        resp.put("sessions_logged", db.countSessions());
+        return resp;
     }
 
     @PostMapping("/auth/login")
-    public ResponseEntity<Map<String, Object>> login(@RequestBody AuthRequest req) {
+    public ResponseEntity<Map<String, Object>> login(@RequestBody AuthRequest req) throws SQLException {
         if (req.username() == null || req.username().isBlank() || req.password() == null || req.password().isBlank()) {
             return ResponseEntity.badRequest().body(Map.of(
                 "valid", false,
@@ -48,25 +45,11 @@ public class AuthController {
         }
 
         String normalizedUser = req.username().trim().toLowerCase();
-        String expectedHash = DatabaseInitializer.hashPassword(req.password());
-
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-            "SELECT id, username, password_hash, active FROM auth_credentials WHERE username = ?",
-            normalizedUser
-        );
-
-        Object activeObj = !rows.isEmpty() ? rows.get(0).get("active") : null;
-        boolean isActive = activeObj instanceof Number n && n.intValue() == 1;
-        boolean valid = isActive
-            && expectedHash.equals(rows.get(0).get("password_hash"));
+        boolean valid = db.validateCredentials(normalizedUser, req.password());
 
         if (valid) {
             String token = "sess_" + UUID.randomUUID().toString().replace("-", "");
-            jdbcTemplate.update(
-                "INSERT INTO auth_sessions (username, valid, token) VALUES (?, 1, ?)",
-                normalizedUser,
-                token
-            );
+            db.logSession(normalizedUser, true, token);
             return ResponseEntity.ok(Map.of(
                 "valid", true,
                 "message", "Credenciales válidas",
@@ -75,10 +58,7 @@ public class AuthController {
             ));
         }
 
-        jdbcTemplate.update(
-            "INSERT INTO auth_sessions (username, valid, token) VALUES (?, 0, NULL)",
-            normalizedUser
-        );
+        db.logSession(normalizedUser, false, null);
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of(
             "valid", false,
             "message", "Credenciales inválidas",
@@ -87,35 +67,29 @@ public class AuthController {
     }
 
     @PostMapping("/auth/register")
-    public ResponseEntity<Map<String, Object>> register(@RequestBody AuthRequest req) {
+    public ResponseEntity<Map<String, Object>> register(@RequestBody AuthRequest req) throws SQLException {
         if (req.username() == null || req.username().isBlank() || req.password() == null || req.password().length() < 4) {
             return ResponseEntity.badRequest().body(Map.of(
                 "message", "Username y password (mín. 4 caracteres) requeridos"
             ));
         }
+
         String normalizedUser = req.username().trim().toLowerCase();
-        try {
-            jdbcTemplate.update(
-                "INSERT INTO auth_credentials (username, password_hash) VALUES (?, ?)",
-                normalizedUser,
-                DatabaseInitializer.hashPassword(req.password())
-            );
+        boolean created = db.registerCredential(normalizedUser, req.password());
+        if (created) {
             return ResponseEntity.status(HttpStatus.CREATED).body(Map.of(
-                "message", "Credencial registrada en auth.db",
+                "message", "Credencial registrada en " + db.getTargetDatabaseName(),
                 "username", normalizedUser
             ));
-        } catch (Exception ex) {
-            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
-                "message", "La credencial ya existe en auth.db"
-            ));
         }
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+            "message", "La credencial ya existe en " + db.getTargetDatabaseName()
+        ));
     }
 
     @GetMapping("/auth/sessions")
-    public Map<String, Object> sessions() {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-            "SELECT id, username, valid, token, created_at FROM auth_sessions ORDER BY id DESC"
-        );
+    public Map<String, Object> sessions() throws SQLException {
+        List<Map<String, Object>> rows = db.listSessions();
         return Map.of("total", rows.size(), "data", rows);
     }
 }

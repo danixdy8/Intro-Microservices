@@ -1,27 +1,37 @@
-# Arquitectura de Microservicios Multilenguaje con SQLite y Docker
+# Arquitectura de Microservicios Multilenguaje: Local (Docker + SQLite) y Nube (AWS ECS Fargate + ECR + DynamoDB)
 
-Implementación de cuatro APIs independientes en **Python (FastAPI)**, **Java (Spring Boot)**, **Go (Gin)** y **JavaScript (Express)**. Cada microservicio gestiona su propia base de datos **SQLite** aislada y persistida mediante volúmenes independientes en **Docker Compose**.
+Implementación de cuatro microservicios independientes en **Python (FastAPI)**, **Java (Spring Boot)**, **Go (Gin)** y **JavaScript (Express)**. Cada API soporta selección dinámica de base de datos mediante variables de entorno (`DB_BACKEND`):
+- **Entorno local (`DB_BACKEND=sqlite`):** cada servicio usa su propia base de datos **SQLite** aislada y persistida con volúmenes en **Docker Compose**.
+- **Entorno nube (`DB_BACKEND=dynamodb`):** cada servicio se despliega en **Amazon ECS con AWS Fargate** usando imágenes en **Amazon ECR**, conectándose a su propia tabla en **Amazon DynamoDB** y enviando registros a **CloudWatch Logs**.
 
-## Arquitectura
+---
 
-| Servicio | Lenguaje y Framework | Puerto | Base de datos SQLite | Volumen Docker |
-| :--- | :--- | :---: | :--- | :--- |
-| `users-api` | Python · FastAPI | `8000` | `/data/users.db` | `users_data` |
-| `auth-api` | Java · Spring Boot | `8001` | `/data/auth.db` | `auth_data` |
-| `orders-api` | Go · Gin | `8002` | `/data/orders.db` | `orders_data` |
-| `products-api` | JavaScript · Express | `8003` | `/data/products.db` | `products_data` |
+## Arquitectura General
 
-## Estructura del repositorio
+| Servicio | Lenguaje / Framework | Puerto | Base de Datos Local (`sqlite`) | Tabla en AWS (`dynamodb`) | Volumen Local |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| `users-api` | Python · FastAPI | `8000` | `/data/users.db` | `users_table` | `users_data` |
+| `auth-api` | Java · Spring Boot | `8001` | `/data/auth.db` | `auth_table` | `auth_data` |
+| `orders-api` | Go · Gin | `8002` | `/data/orders.db` | `orders_table` | `orders_data` |
+| `products-api` | JavaScript · Express | `8003` | `/data/products.db` | `products_table` | `products_data` |
 
-- `docker-compose.yml`: Orquestación de los 4 contenedores, puertos y 4 volúmenes independientes.
+---
+
+## Estructura del Repositorio
+
+- `docker-compose.yml`: Orquestación local de los 4 contenedores con `DB_BACKEND=sqlite`, puertos y 4 volúmenes independientes.
 - `users-api/`: API en Python/FastAPI (`Dockerfile`, `requirements.txt`, `app/`).
 - `auth-api/`: API en Java/Spring Boot (`Dockerfile`, `pom.xml`, `src/`).
 - `orders-api/`: API en Go/Gin (`Dockerfile`, `go.mod`, `main.go`).
 - `products-api/`: API en JavaScript/Express (`Dockerfile`, `package.json`, `src/`).
+- `aws/`: Configuraciones para el despliegue en AWS:
+  - `aws/iam-dynamodb-policy.json`: Política IAM de mínimo privilegio para las 4 tablas DynamoDB.
+  - `aws/task-definitions/`: Definiciones de tarea JSON para AWS ECS Fargate.
+  - `aws/GUIA_DESPLIEGUE_AWS.md`: Guía completa paso a paso para ECR, DynamoDB, IAM, ECS Fargate y CloudWatch.
 
 ---
 
-## Ejecución con Docker Compose
+## Parte A. Ejecución Local con Docker Compose (SQLite)
 
 ### 1. Construir y levantar los 4 microservicios
 
@@ -29,45 +39,50 @@ Implementación de cuatro APIs independientes en **Python (FastAPI)**, **Java (S
 docker compose up --build -d
 ```
 
-### 2. Comprobar estado de los contenedores
+### 2. Comprobar estado y logs
 
 ```bash
 docker compose ps
-```
-
-### 3. Visualizar logs
-
-```bash
-# Todos los servicios
 docker compose logs -f
-
-# Un servicio específico
-docker compose logs -f users-api
-docker compose logs -f auth-api
-docker compose logs -f orders-api
-docker compose logs -f products-api
 ```
 
-### 4. Detener los servicios (conservando los volúmenes SQLite)
+### 3. Detener los servicios (conservando los volúmenes SQLite)
 
 ```bash
 docker compose down
 ```
 
-### 5. Detener y eliminar también los volúmenes
+---
 
-```bash
-docker compose down -v
+## Parte B. Despliegue en AWS (ECR + ECS Fargate + DynamoDB)
+
+Cada microservicio selecciona **Amazon DynamoDB** automáticamente cuando se configura:
+
+```text
+DB_BACKEND=dynamodb
+AWS_REGION=<tu_region>
+DYNAMODB_TABLE=<nombre_de_tabla>
 ```
+
+> **Seguridad:** No se almacenan credenciales ni claves de AWS en el repositorio. Las tareas en ECS Fargate obtienen permisos mediante un **IAM Task Role** (`ecsMicroservicesDynamoRole`).
+
+Sigue la guía detallada en [**aws/GUIA_DESPLIEGUE_AWS.md**](./aws/GUIA_DESPLIEGUE_AWS.md) para:
+1. Crear las 4 tablas en DynamoDB (`users_table`, `auth_table`, `orders_table`, `products_table`) con clave de partición `id` (`String`).
+2. Configurar los roles IAM (`ecsTaskExecutionRole` y `ecsMicroservicesDynamoRole`).
+3. Subir las 4 imágenes Docker a **Amazon ECR**.
+4. Registrar las definiciones de tarea de `aws/task-definitions/` y desplegar los 4 servicios en **Amazon ECS Fargate**.
+5. Validar persistencia, puertos (`8000`–`8003`) y logs en **CloudWatch**.
 
 ---
 
 ## Pruebas de Endpoints
 
-### Users API — Python / FastAPI (`http://localhost:8000`)
+*(En AWS reemplaza `localhost` por la IP pública asignada a la tarea Fargate de cada servicio).*
+
+### Users API — Python / FastAPI (`:8000`)
 
 ```bash
-# Estado del servicio
+# Estado del servicio y backend activo
 curl http://localhost:8000/health
 
 # Registrar usuario
@@ -90,9 +105,9 @@ curl -X PUT http://localhost:8000/users/1 \
 curl -X DELETE http://localhost:8000/users/1
 ```
 
-### Auth API — Java / Spring Boot (`http://localhost:8001`)
+### Auth API — Java / Spring Boot (`:8001`)
 
-Credenciales precargadas automáticamente en `auth.db`:
+Credenciales precargadas automáticamente tanto en `auth.db` como en `auth_table`:
 - `admin@example.com` / `admin123`
 - `user@example.com` / `user123`
 
@@ -110,16 +125,16 @@ curl -X POST http://localhost:8001/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username":"admin@example.com","password":"incorrecta"}'
 
-# Registrar nueva credencial en auth.db
+# Registrar nueva credencial
 curl -X POST http://localhost:8001/auth/register \
   -H "Content-Type: application/json" \
   -d '{"username":"nuevo@example.com","password":"clave123"}'
 
-# Consultar sesiones / registros de autenticación en auth.db
+# Consultar sesiones registradas
 curl http://localhost:8001/auth/sessions
 ```
 
-### Orders API — Go / Gin (`http://localhost:8002`)
+### Orders API — Go / Gin (`:8002`)
 
 ```bash
 # Estado del servicio
@@ -145,7 +160,7 @@ curl -X PATCH http://localhost:8002/orders/1/status \
 curl -X DELETE http://localhost:8002/orders/1
 ```
 
-### Products API — JavaScript / Express (`http://localhost:8003`)
+### Products API — JavaScript / Express (`:8003`)
 
 ```bash
 # Estado del servicio
@@ -170,18 +185,3 @@ curl -X PUT http://localhost:8003/products/1 \
 # Eliminar producto
 curl -X DELETE http://localhost:8003/products/1
 ```
-
----
-
-## Verificación de Persistencia (Volúmenes SQLite)
-
-1. Registra datos en las 4 APIs (`POST /users`, `POST /auth/login`, `POST /orders`, `POST /products`).
-2. Detén y elimina los contenedores sin borrar los volúmenes:
-   ```bash
-   docker compose down
-   ```
-3. Recrea y vuelve a levantar los contenedores:
-   ```bash
-   docker compose up -d
-   ```
-4. Consulta nuevamente cada servicio (`GET /users`, `GET /auth/sessions`, `GET /orders`, `GET /products`). Todos los registros permanecen intactos en `users_data`, `auth_data`, `orders_data` y `products_data`.
