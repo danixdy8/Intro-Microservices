@@ -58,20 +58,45 @@ done
 Necesitas dos roles en **IAM -> Roles**:
 
 ### 2.1. `ecsTaskExecutionRole` (para descargar imágenes de ECR y escribir logs en CloudWatch)
-1. Si ya existe en tu cuenta (AWS suele crearlo automáticamente la primera vez que usas ECS), verifícalo en **IAM -> Roles**.
-2. Si no existe:
-   - **Trusted entity:** AWS Service -> **Elastic Container Service** -> **Elastic Container Service Task**.
-   - **Policy:** `AmazonECSTaskExecutionRolePolicy` (y si usas creación automática de grupos de logs, añade `logs:CreateLogGroup`).
-   - **Role name:** `ecsTaskExecutionRole`.
+1. Si ya existe en tu cuenta (AWS suele crearlo automáticamente la primera vez que usas ECS), ábrelo en **IAM -> Roles -> `ecsTaskExecutionRole`**.
+2. Si no existe, créalo con **Trusted entity:** AWS Service -> **Elastic Container Service** -> **Elastic Container Service Task**, y adjunta `AmazonECSTaskExecutionRolePolicy`.
+3. **Importante (`logs:CreateLogGroup`):** la política administrada `AmazonECSTaskExecutionRolePolicy` **no** incluye permiso para crear Log Groups automáticamente. Tienes dos opciones:
+   - **Opción recomendada:** dentro de `ecsTaskExecutionRole` -> **Add permissions -> Create inline policy -> JSON**, agrega:
+     ```json
+     {
+       "Version": "2012-10-17",
+       "Statement": [
+         {
+           "Effect": "Allow",
+           "Action": "logs:CreateLogGroup",
+           "Resource": "*"
+         }
+       ]
+     }
+     ```
+   - **Alternativa:** crear manualmente en **CloudWatch -> Log groups** (en tu misma región, ej. `us-east-2`) los 4 grupos: `/ecs/users-api`, `/ecs/auth-api`, `/ecs/orders-api`, `/ecs/products-api`.
 
 ### 2.2. `ecsMicroservicesDynamoRole` (Task Role para que las 4 APIs lean y escriban en DynamoDB)
 1. Ve a **IAM -> Policies -> Create policy -> JSON**.
-2. Pega el contenido de [`aws/iam-dynamodb-policy.json`](./iam-dynamodb-policy.json) reemplazando `<AWS_REGION>` (ej. `us-east-1`) y `<AWS_ACCOUNT_ID>` (tu ID de cuenta de 12 dígitos).
+2. Pega el contenido de [`aws/iam-dynamodb-policy.json`](./iam-dynamodb-policy.json) reemplazando `<AWS_REGION>` (ej. `us-east-2`) y `<AWS_ACCOUNT_ID>` (tu ID de cuenta de 12 dígitos).
 3. Nómbrala `MicroservicesDynamoDBPolicy`.
 4. Ve a **IAM -> Roles -> Create role**:
-   - **Trusted entity:** AWS Service -> **Elastic Container Service** -> **Elastic Container Service Task**.
+   - **Trusted entity:** AWS Service -> **Elastic Container Service** -> **Elastic Container Service Task** (¡asegúrate de elegir la opción que termina en **Task**!).
    - Adjunta la política `MicroservicesDynamoDBPolicy`.
    - **Role name:** `ecsMicroservicesDynamoRole`.
+5. Verifica en la pestaña **Trust relationships** del rol que el `Service` sea exactamente `ecs-tasks.amazonaws.com`:
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Principal": { "Service": "ecs-tasks.amazonaws.com" },
+         "Action": "sts:AssumeRole"
+       }
+     ]
+   }
+   ```
 
 ---
 
